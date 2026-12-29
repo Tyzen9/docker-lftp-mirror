@@ -41,6 +41,16 @@ LFTP_TEMP_GLOBS = ("*.lftp", "*.lftp-pget-status")
 # How often (seconds) to check in-flight files for growth/completion.
 ACTIVE_POLL_INTERVAL = 5
 
+# Local files created or changed within this many minutes are excluded from
+# the mirror, so --delete leaves them alone. Protects files that other tools
+# put in the target tree (e.g. unpackerr's extracted video) until they've been
+# imported. 0 disables it. Note: if a whole directory disappears from the
+# source, lftp still removes it with everything inside.
+DELETE_GRACE_MINUTES = int(os.environ.get('DELETE_GRACE_MINUTES', '0'))
+GRACE_EXCLUDES_FILE = "/tmp/lftp-grace-excludes"
+# Characters with special meaning in a POSIX extended regex (lftp --exclude-rx).
+_ERE_SPECIAL = set('\\.[]()*+?{}|^$')
+
 # Set to disable the /status and /events HTTP API entirely, rather than
 # just leaving its port unpublished.
 DISABLE_WEB_API = os.environ.get('DISABLE_WEB_API', 'false').lower() in ('1', 'true', 'yes', 'on')
@@ -177,6 +187,32 @@ def remove_orphan_temp_files():
                 logging.info(f"  🧹 Removed stale lftp temp file: {os.path.relpath(full, TARGET_DIR)}")
             except OSError as e:
                 logging.warning(f"Failed to remove stale lftp temp file {full}: {e}")
+
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+def write_grace_excludes():
+    """Write an lftp --exclude-rx-from file listing every local file created or
+    changed in the last DELETE_GRACE_MINUTES, so this cycle's --delete skips
+    them. ctime is used as well as mtime because extracted files keep the
+    archive's old mtime but get a fresh ctime when written or moved."""
+    cutoff = time.time() - DELETE_GRACE_MINUTES * 60
+    patterns = []
+    for root, _dirs, files in os.walk(TARGET_DIR):
+        for name in files:
+            if is_lftp_temp(name):
+                continue
+            full = os.path.join(root, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if max(st.st_mtime, st.st_ctime) >= cutoff:
+                rel = os.path.relpath(full, TARGET_DIR)
+                patterns.append("^" + "".join("\\" + c if c in _ERE_SPECIAL else c for c in rel) + "$")
+    with open(GRACE_EXCLUDES_FILE, "w") as f:
+        f.write("".join(p + "\n" for p in patterns))
+    if patterns:
+        logging.info(f"  🛡️  Protecting {len(patterns)} recently changed local file(s) from --delete")
+    return len(patterns)
 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 def run_lftp(command, pending):
@@ -416,6 +452,9 @@ def main():
     # lftp's own temp files are excluded so --delete leaves partial
     # downloads alone (excluded files are never deleted locally).
     temp_excludes = " ".join(f"--exclude-glob '{g}'" for g in LFTP_TEMP_GLOBS)
+    if DELETE_GRACE_MINUTES > 0:
+        temp_excludes += f" --exclude-rx-from={GRACE_EXCLUDES_FILE}"
+        logging.info(f"🛡️  Delete grace: local files changed in the last {DELETE_GRACE_MINUTES} min are never deleted")
     lftp_command = f"/usr/bin/lftp -u {SSH_USERNAME},{SSH_PASSWORD} -e \"mirror --continue --verbose --delete --parallel=5 --use-pget-n=5 {temp_excludes} {exclude_string} {SOURCE_DIR} {TARGET_DIR}; quit\" sftp://{SOURCE_HOSTNAME}:{SSH_PORT}"
     # FIX: Pass lftp_command as a list to eliminate shell=True
     # lftp_command = [
@@ -436,6 +475,8 @@ def main():
 
         # Run the command
         try:
+            if DELETE_GRACE_MINUTES > 0:
+                write_grace_excludes()
             returncode, downloaded, removed = run_lftp(lftp_command, pending)
             if returncode != 0:
                 logging.error(f"lftp failed with exit code {returncode}")
