@@ -76,6 +76,23 @@ These environment variables are optional, and could be used to adjust functional
 | DISABLE_WEB_API | boolean | false | Set to `true` to disable the [status API](#status-api) entirely, rather than just leaving `WEB_PORT` unpublished |
 | DELETE_GRACE_MINUTES | number | 0 | Local files created or changed within this many minutes are never deleted by `mirror --delete`, even if they don't exist on the source. Use it when another tool writes into the target tree, e.g. unpackerr's extracted video, which would otherwise be deleted before Radarr/Sonarr import it. `0` disables it. If a whole directory disappears from the source, it's still removed with everything inside |
 
+## Using with unpackerr (or other tools that write into the target)
+Because the mirror runs with `--delete`, anything another tool creates in the target folder is deleted at the next sync, since it doesn't exist on the source. [unpackerr](https://github.com/Unpackerr/unpackerr) is the common case: it extracts RAR releases next to the archive parts, and the extracted video can be deleted before Radarr or Sonarr imports it.
+
+Two settings prevent this:
+
+```yaml
+    environment:
+      # unpackerr extracts into a temporary <release>_unpackerred folder first.
+      # Excluded paths are never deleted, so long extractions aren't wiped halfway through.
+      - SOURCE_EXCLUDES=temp/,_unpackerred/
+      # Leave local files created or changed in the last 30 minutes alone,
+      # so the extracted video survives until it's imported.
+      - DELETE_GRACE_MINUTES=30
+```
+
+With `DELETE_GRACE_MINUTES` set, the startup log shows `🛡️ Delete grace: …`, and each sync that protects files logs `🛡️ Protecting N recently changed local file(s) from --delete`. Change time is checked as well as modified time, because extracted files often keep the archive's original modified date. The grace period protects individual files only: if a whole directory disappears from the source, it's still removed along with everything in it.
+
 ## Healthcheck
 The image defines a Docker `HEALTHCHECK` that runs every 60 seconds. A heartbeat file is touched at the start of each sync cycle and whenever there is `lftp` progress (a line of output, or growth of an in-flight `.lftp` temp file); a watchdog thread kills the `lftp` process if there's no progress for `STALL_TIMEOUT` seconds, so a dead SFTP connection can't hang forever, while a single large file that's copying quietly isn't mistaken for a stall. The healthcheck reports unhealthy if the heartbeat file is missing or older than `UPDATE_INTERVAL + STALL_TIMEOUT` (plus a small grace period), which lets orchestrators (e.g. Docker Compose `restart: unless-stopped`, Kubernetes liveness probes) detect and restart a hung container.
 
